@@ -14,7 +14,7 @@ from datetime import datetime, date
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-BOT_TOKEN = "9287958720:AAGLWsL5ky1ObXPNe5bvS3OoK1SvT_kFJtE"
+BOT_TOKEN = "8639261252:AAG2SAJAgsNtYIJN4bdb9HWI78lwDykfyYA"
 STOP_NOW = False
 
 # OFFICIAL DOMAINS
@@ -202,7 +202,8 @@ def parse_balance(balance_str):
 API_BASE_URL = "https://api.yaarwapi62in.com/api/webapi"
 
 def make_signature(payload_without_sig_and_ts):
-    raw = json.dumps(payload_without_sig_and_ts, separators=(",", ":"), sort_keys=True)
+    filtered = {k: v for k, v in payload_without_sig_and_ts.items() if v != "" and v is not None}
+    raw = json.dumps(filtered, separators=(",", ":"), sort_keys=True)
     return hashlib.md5(raw.encode("utf-8")).hexdigest().upper()
 
 def build_signed_payload(data):
