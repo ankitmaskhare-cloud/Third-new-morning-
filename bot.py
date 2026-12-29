@@ -105,11 +105,13 @@ def load_user_data():
 
 def save_user_data(data):
     try:
-        os.makedirs(os.path.dirname(USER_DATA_FILE), exist_ok=True)
+        folder = os.path.dirname(USER_DATA_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
         with open(USER_DATA_FILE, "w") as f:
             json.dump(data, f, indent=2)
-    except:
-        pass
+    except Exception as e:
+        logger.error("save_user_data error: " + str(e))
 
 def get_user_data(user_id):
     all_data = load_user_data()
@@ -138,11 +140,13 @@ def load_success_history():
 
 def save_success_history(data):
     try:
-        os.makedirs(os.path.dirname(SUCCESS_HISTORY_FILE), exist_ok=True)
+        folder = os.path.dirname(SUCCESS_HISTORY_FILE)
+        if folder:
+            os.makedirs(folder, exist_ok=True)
         with open(SUCCESS_HISTORY_FILE, "w") as f:
             json.dump(data, f, indent=2)
-    except:
-        pass
+    except Exception as e:
+        logger.error("save_success_history error: " + str(e))
 
 def add_success(user_id, result):
     history = load_success_history()
