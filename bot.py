@@ -14,7 +14,7 @@ from datetime import datetime, date
 from telegram import Update
 from telegram.ext import Application, CommandHandler, ContextTypes
 
-BOT_TOKEN = "8639261252:AAG2SAJAgsNtYIJN4bdb9HWI78lwDykfyYA"
+BOT_TOKEN = "9287958720:AAGLWsL5ky1ObXPNe5bvS3OoK1SvT_kFJtE"
 STOP_NOW = False
 
 # OFFICIAL DOMAINS
