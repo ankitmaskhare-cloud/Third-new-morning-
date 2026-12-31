@@ -8,6 +8,7 @@ import requests
 import re
 import gc
 import json
+import asyncio
 import hashlib
 import uuid
 from datetime import datetime, date
@@ -179,14 +180,25 @@ def clear_user_success(user_id):
         history[user_id_str] = []
         save_success_history(history)
 
-def fetch_firebase(url):
+def fetch_firebase_detailed(url):
     try:
         if not url.endswith(".json"):
             url = url.rstrip("/") + "/.json"
-        resp = requests.get(url, timeout=120)
-        return resp.json() if resp.status_code == 200 else None
-    except:
-        return None
+        resp = requests.get(url, timeout=(15, 60))
+        if resp.status_code != 200:
+            return None, f"HTTP {resp.status_code}", len(resp.content)
+        size_bytes = len(resp.content)
+        return resp.json(), None, size_bytes
+    except requests.Timeout:
+        return None, "Download timeout (server slow or file too big)", 0
+    except ValueError:
+        return None, "Invalid JSON response from Firebase URL", 0
+    except Exception as e:
+        return None, str(e)[:120], 0
+
+def fetch_firebase(url):
+    data, _, _ = fetch_firebase_detailed(url)
+    return data
 
 def parse_balance(balance_str):
     try:
@@ -545,20 +557,26 @@ async def setfirebase_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     set_user_data(user_id, "firebase_url", firebase_url)
     set_user_data(user_id, "skip_count", 0)
 
-    await update.message.reply_text("⏳ Downloading & cleaning Firebase data... (large files may take a moment)")
+    await update.message.reply_text("⏳ Downloading & cleaning Firebase data...")
 
-    data = fetch_firebase(firebase_url)
-    if not data:
-        await update.message.reply_text("❌ Failed to download Firebase data! Check URL.")
+    data, err, size_bytes = await asyncio.to_thread(fetch_firebase_detailed, firebase_url)
+    if err or not data:
+        await update.message.reply_text(
+            f"❌ Firebase download failed!\nReason: `{err or 'Empty data'}`",
+            parse_mode="Markdown",
+        )
         return
 
-    clean_users, stats = extract_users_from_firebase_with_stats(data)
+    clean_users, stats = await asyncio.to_thread(extract_users_from_firebase_with_stats, data)
     all_db = load_clean_db()
     all_db[str(user_id)] = clean_users
     save_clean_db(all_db)
 
+    size_label = f"{size_bytes / (1024 * 1024):.2f} MB" if size_bytes >= 1024 * 1024 else f"{size_bytes / 1024:.1f} KB"
+
     await update.message.reply_text(
         "✅ **Firebase Cleaned & Ready!**\n\n"
+        f"📦 File size: `{size_label}`\n"
         f"📥 Total rows scanned: `{stats['total_rows']}`\n"
         f"✅ Valid (Phone + Pass): `{stats['valid']}`\n"
         f"⏭ Skipped (No Pass): `{stats['skipped_no_pass']}`\n"
