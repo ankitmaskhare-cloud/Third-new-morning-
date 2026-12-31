@@ -610,15 +610,57 @@ class GameBot:
     def _extract_main_page(self):
         try:
             res = self._post("GetUserInfo", {}, timeout=12)
-            if res.get("code") != 0:
-                return
-            d = res.get("data") or {}
-            amt = d.get("amount")
-            if amt is not None:
-                self.wallet = f"₹{float(amt):.2f}"
-            recharge_times = d.get("userRechargeTimes", 0)
-            if recharge_times and int(recharge_times) > 0:
-                self.first_deposit = [f"Recharged {recharge_times}x"]
+            if res.get("code") == 0:
+                d = res.get("data") or {}
+                logger.info(f"GetUserInfo keys={list(d.keys())} amount={d.get('amount')}")
+                amt = None
+                for key in ("amount", "totalAmount", "balance", "totalBalance", "wallet", "userAmount", "money", "availableBalance"):
+                    val = d.get(key)
+                    if val is not None and str(val).strip() != "":
+                        try:
+                            fval = float(str(val).replace(",", "").strip())
+                            if amt is None or fval > amt:
+                                amt = fval
+                        except (ValueError, TypeError):
+                            pass
+                if amt is not None:
+                    self.wallet = f"₹{amt:.2f}"
+                recharge_times = d.get("userRechargeTimes", 0)
+                if recharge_times and int(recharge_times) > 0:
+                    self.first_deposit = [f"Recharged {recharge_times}x"]
+
+            # Fallback: if GetUserInfo gave 0 or N/A, also check GetBalance / GetSafeAmount
+            if self.wallet in ("N/A", "₹0.00"):
+                for ep in ("GetBalance", "GetUserAmount", "GetSafeAmount"):
+                    try:
+                        rb = self._post(ep, {}, timeout=10)
+                        if rb.get("code") == 0:
+                            bd = rb.get("data") or {}
+                            logger.info(f"{ep} data={bd}")
+                            if isinstance(bd, dict):
+                                for key in ("amount", "balance", "totalBalance", "totalAmount", "safeAmount", "money"):
+                                    val = bd.get(key)
+                                    if val is not None and str(val).strip() != "":
+                                        try:
+                                            fval = float(str(val).replace(",", "").strip())
+                                            if ep == "GetSafeAmount" and fval > 0:
+                                                self.safe_balance = f"₹{fval:.2f}"
+                                            elif fval > 0:
+                                                self.wallet = f"₹{fval:.2f}"
+                                                break
+                                        except (ValueError, TypeError):
+                                            pass
+                            elif isinstance(bd, (int, float, str)):
+                                try:
+                                    fval = float(str(bd).replace(",", "").strip())
+                                    if fval > 0:
+                                        self.wallet = f"₹{fval:.2f}"
+                                except (ValueError, TypeError):
+                                    pass
+                        if self.wallet not in ("N/A", "₹0.00"):
+                            break
+                    except Exception:
+                        pass
         except Exception as e:
             logger.warning("GetUserInfo error: " + str(e)[:60])
 
@@ -660,7 +702,10 @@ class GameBot:
             rule = d.get("withdrawalsrule") or {}
             can_w = rule.get("canWithdrawAmount")
             if can_w is not None:
-                self.withdrawable = f"₹{float(can_w):.2f}"
+                fcan = float(can_w)
+                self.withdrawable = f"₹{fcan:.2f}"
+                if fcan > 0 and self.wallet in ("N/A", "₹0.00"):
+                    self.wallet = f"₹{fcan:.2f}"
             bank_name = d.get("lastBandCarkName")
             if bank_name:
                 self.bank_name = str(bank_name)
