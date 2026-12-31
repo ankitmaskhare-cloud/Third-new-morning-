@@ -219,7 +219,30 @@ def parse_balance(balance_str):
 
 API_BASE_URL = "https://api.yaarwapi62in.com/api/webapi"
 REQUEST_DELAY = 2.0  # Seconds between each login request
-PROXY_URL = ""       # Optional: e.g. "http://user:pass@host:port"
+PROXY_URL = ""       # Optional single proxy override
+PROXY_LIST = [
+    "http://bxynddpn:zbvctz2ebxyz@45.38.107.97:6014",
+    "http://bxynddpn:zbvctz2ebxyz@38.154.185.97:6370",
+    "http://bxynddpn:zbvctz2ebxyz@198.46.161.42:5092",
+    "http://bxynddpn:zbvctz2ebxyz@64.137.10.153:5803",
+    "http://bxynddpn:zbvctz2ebxyz@104.164.49.38:7693",
+    "http://bxynddpn:zbvctz2ebxyz@23.26.71.145:5628",
+    "http://bxynddpn:zbvctz2ebxyz@104.239.107.47:5699",
+    "http://bxynddpn:zbvctz2ebxyz@23.229.19.94:8689",
+    "http://bxynddpn:zbvctz2ebxyz@2.57.20.2:6983",
+    "http://bxynddpn:zbvctz2ebxyz@198.154.89.151:6242",
+]
+_PROXY_INDEX = 0
+
+def get_next_proxy():
+    global _PROXY_INDEX
+    if PROXY_URL:
+        return PROXY_URL
+    if not PROXY_LIST:
+        return ""
+    proxy = PROXY_LIST[_PROXY_INDEX % len(PROXY_LIST)]
+    _PROXY_INDEX += 1
+    return proxy
 
 def make_signature(payload_without_sig_and_ts):
     filtered = {k: v for k, v in payload_without_sig_and_ts.items() if v != "" and v is not None}
@@ -299,8 +322,9 @@ class GameBot:
     def setup(self):
         try:
             self.session = requests.Session()
-            if PROXY_URL:
-                self.session.proxies.update({"http": PROXY_URL, "https": PROXY_URL})
+            proxy = get_next_proxy()
+            if proxy:
+                self.session.proxies.update({"http": proxy, "https": proxy})
             return True
         except Exception as e:
             self.reason = "Session error: " + str(e)[:60]
