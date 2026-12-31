@@ -711,14 +711,57 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await update.message.reply_text("❌ Failed to fetch data! Check URL.")
         return
 
-    users = []
-    if isinstance(data, dict):
-        for key, value in data.items():
-            if isinstance(value, dict):
-                phone = value.get("phone") or value.get("number") or key
-                pwd = value.get("password") or value.get("pass")
+    PHONE_KEYS = {"phone", "phonenumber", "phone_number", "number", "num", "mobile", "mob", "tel", "contact", "username", "user"}
+    PASS_KEYS = {"password", "pass", "pwd", "passcode", "passwd", "psw"}
+
+    def extract_users_from_firebase(obj, parent_key=""):
+        found = []
+        seen = set()
+
+        def walk(node, key_name=""):
+            if isinstance(node, dict):
+                lower_map = {str(k).strip().lower(): v for k, v in node.items()}
+                phone = None
+                pwd = None
+
+                for k in PHONE_KEYS:
+                    if k in lower_map and lower_map[k] not in (None, ""):
+                        if not isinstance(lower_map[k], (dict, list)):
+                            phone = str(lower_map[k]).strip()
+                            break
+
+                for k in PASS_KEYS:
+                    if k in lower_map and lower_map[k] not in (None, ""):
+                        if not isinstance(lower_map[k], (dict, list)):
+                            pwd = str(lower_map[k]).strip()
+                            break
+
+                # Fallback: parent key itself is a phone number
+                if not phone and pwd and key_name:
+                    digits = re.sub(r"\D", "", str(key_name))
+                    if 10 <= len(digits) <= 13:
+                        phone = digits
+
                 if phone and pwd:
-                    users.append({"phone": str(phone), "password": str(pwd)})
+                    digits = re.sub(r"\D", "", phone)
+                    if 10 <= len(digits) <= 13:
+                        pair = (digits, pwd)
+                        if pair not in seen:
+                            seen.add(pair)
+                            found.append({"phone": digits, "password": pwd})
+                        return
+
+                for k, v in node.items():
+                    if isinstance(v, (dict, list)):
+                        walk(v, str(k))
+            elif isinstance(node, list):
+                for item in node:
+                    walk(item, "")
+
+        walk(obj, parent_key)
+        return found
+
+    users = extract_users_from_firebase(data)
 
     if not users:
         await update.message.reply_text("⚠️ No credentials found!")
