@@ -448,7 +448,7 @@ async def start_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     else:
         msg += "\n❌ Set Firebase! /setfirebase <url>"
 
-    await update.message.reply_text(msg)
+    await update.message.reply_text(msg, reply_markup=get_main_keyboard())
 
 
 async def setfirebase_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -494,7 +494,7 @@ async def status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "Skip: " + str(user_data.get("skip_count", 0)) + "\n"
         "History: " + str(len(success_list)) + " IDs"
     )
-    await update.message.reply_text(msg)
+    await update.message.reply_text(msg, reply_markup=get_main_keyboard())
 
 
 def sort_by_balance(success_list):
@@ -579,14 +579,14 @@ async def send_success_list(update, success_list, title, filter_fn=None, date_fi
 
         if (idx + 1) % 3 == 0:
             try:
-                await update.message.reply_text(msg)
+                await update.message.reply_text(msg, reply_markup=get_main_keyboard())
             except:
                 pass
             msg = ""
 
     if msg.strip():
         try:
-            await update.message.reply_text(msg)
+            await update.message.reply_text(msg, reply_markup=get_main_keyboard())
         except:
             pass
 
@@ -963,7 +963,7 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             )
 
             try:
-                await update.message.reply_text(msg)
+                await update.message.reply_text(msg, reply_markup=get_main_keyboard())
             except Exception as e:
                 logger.error("Send success error: " + str(e))
                 pass
