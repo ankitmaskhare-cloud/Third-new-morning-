@@ -34,8 +34,8 @@ MAX_DOMAIN_FAILS = 3
 VIP_REQUIREMENTS = {0: 0, 1: 3000, 2: 30000, 3: 200000, 4: 2000000, 5: 20000000}
 VIP_REWARDS = {1: {"level_up": 60, "monthly": 0}, 2: {"level_up": 180, "monthly": 0}, 3: {"level_up": 690, "monthly": 200}, 4: {"level_up": 1290, "monthly": 600}, 5: {"level_up": 6900, "monthly": 1600}}
 
-USER_DATA_FILE = os.environ.get("USER_DATA_FILE", "yaarwin_user_data.json")
-SUCCESS_HISTORY_FILE = os.environ.get("SUCCESS_HISTORY_FILE", "yaarwin_success_history.json")
+USER_DATA_FILE = "yaarwin_user_data.json"
+SUCCESS_HISTORY_FILE = "yaarwin_success_history.json"
 
 logging.basicConfig(format="%(asctime)s - %(levelname)s - %(message)s", level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -200,6 +200,8 @@ def parse_balance(balance_str):
 # ============================
 
 API_BASE_URL = "https://api.yaarwapi62in.com/api/webapi"
+REQUEST_DELAY = 2.0  # Seconds between each login request
+PROXY_URL = ""       # Optional: e.g. "http://user:pass@host:port"
 
 def make_signature(payload_without_sig_and_ts):
     filtered = {k: v for k, v in payload_without_sig_and_ts.items() if v != "" and v is not None}
@@ -279,6 +281,8 @@ class GameBot:
     def setup(self):
         try:
             self.session = requests.Session()
+            if PROXY_URL:
+                self.session.proxies.update({"http": PROXY_URL, "https": PROXY_URL})
             return True
         except Exception as e:
             self.reason = "Session error: " + str(e)[:60]
@@ -308,6 +312,9 @@ class GameBot:
                 "username": normalize_phone(self.phone),
             }
 
+            if REQUEST_DELAY > 0:
+                time.sleep(REQUEST_DELAY)
+
             res = self._post("Login", login_data, timeout=15)
             if res.get("code") == 0 and res.get("data", {}).get("token"):
                 self.token = res["data"]["token"]
@@ -315,8 +322,10 @@ class GameBot:
                 self.success = True
                 return True
 
+            code = res.get("code")
+            msg_code = res.get("msgCode")
             msg = res.get("msg") or "Login failed"
-            self.reason = msg
+            self.reason = f"{msg} (code={code}, msgCode={msg_code})"
             return False
         except requests.Timeout:
             self.reason = "Login timeout"
