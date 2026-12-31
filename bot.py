@@ -11,6 +11,7 @@ import json
 import asyncio
 import hashlib
 import uuid
+import random
 from datetime import datetime, date
 from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
 from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
@@ -60,7 +61,9 @@ def switch_domain():
 
 def test_domain(domain):
     try:
-        resp = requests.get("https://" + domain, timeout=5, allow_redirects=True)
+        proxy = proxy_manager.get_proxy(ignore_cooldown=False) if "proxy_manager" in globals() else ""
+        proxies = {"http": proxy, "https": proxy} if proxy else None
+        resp = requests.get("https://" + domain, timeout=6, allow_redirects=True, proxies=proxies)
         return resp.status_code == 200
     except:
         return False
@@ -232,17 +235,212 @@ PROXY_LIST = [
     "http://bxynddpn:zbvctz2ebxyz@2.57.20.2:6983",
     "http://bxynddpn:zbvctz2ebxyz@198.154.89.151:6242",
 ]
-_PROXY_INDEX = 0
+PROXY_CONFIG_FILE = "yaarwin_proxies.json"
+PROXY_COOLDOWN_NETWORK = 180   # 3 min on repeated network/timeout errors
+PROXY_COOLDOWN_RATELIMIT = 300 # 5 min on 429/403
+PROXY_MAX_CONSEC_FAILS = 2     # Enter cooldown after N consecutive fails
 
-def get_next_proxy():
-    global _PROXY_INDEX
-    if PROXY_URL:
-        return PROXY_URL
-    if not PROXY_LIST:
-        return ""
-    proxy = PROXY_LIST[_PROXY_INDEX % len(PROXY_LIST)]
-    _PROXY_INDEX += 1
+USER_AGENTS = [
+    "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Edg/153.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 15; SM-S938B) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; OnePlus 12) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Redmi Note 13 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 15; Pixel 9 Pro) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/136.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 13; SM-A546E) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/133.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Vivo V30) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Mobile Safari/537.36",
+    "Mozilla/5.0 (Linux; Android 14; Realme GT 6) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Mobile Safari/537.36",
+]
+
+def get_random_user_agent():
+    return random.choice(USER_AGENTS)
+
+def get_jitter_delay(base_delay):
+    if base_delay <= 0:
+        return 0.0
+    low = base_delay * 0.75
+    high = base_delay * 1.25
+    return random.uniform(low, high)
+
+def mask_proxy(proxy):
+    """Hide proxy credentials in logs/Telegram messages."""
+    if not proxy:
+        return "DIRECT"
+    if "@" in proxy:
+        return proxy.split("@", 1)[1]
     return proxy
+
+class ProxyManager:
+    def __init__(self, initial_proxies):
+        self.proxies = []
+        self.stats = {}
+        self.index = 0
+        self._load(initial_proxies)
+
+    def _default_stat(self):
+        return {
+            "success": 0,
+            "fail": 0,
+            "consec_fails": 0,
+            "rate_limits": 0,
+            "cooldown_until": 0.0,
+            "avg_latency": 0.0,
+            "last_ip": "",
+            "last_error": "",
+        }
+
+    def _load(self, initial_proxies):
+        loaded = None
+        try:
+            if os.path.exists(PROXY_CONFIG_FILE):
+                with open(PROXY_CONFIG_FILE, "r") as f:
+                    data = json.load(f)
+                    if isinstance(data, list) and data:
+                        loaded = [p.strip() for p in data if str(p).strip()]
+        except Exception as e:
+            logger.warning("Failed to load proxy config: " + str(e))
+        self.proxies = loaded if loaded is not None else list(initial_proxies)
+        for p in self.proxies:
+            self.stats[p] = self._default_stat()
+
+    def save(self):
+        try:
+            with open(PROXY_CONFIG_FILE, "w") as f:
+                json.dump(self.proxies, f, indent=2)
+        except Exception as e:
+            logger.error("Failed to save proxy config: " + str(e))
+
+    def add_proxy(self, proxy_url):
+        proxy_url = proxy_url.strip()
+        if not proxy_url:
+            return False, "Empty proxy URL"
+        if proxy_url in self.proxies:
+            return False, "Proxy already exists"
+        self.proxies.append(proxy_url)
+        self.stats[proxy_url] = self._default_stat()
+        self.save()
+        return True, f"Added {mask_proxy(proxy_url)}"
+
+    def remove_proxy(self, idx_1based):
+        if idx_1based < 1 or idx_1based > len(self.proxies):
+            return False, "Invalid proxy number"
+        removed = self.proxies.pop(idx_1based - 1)
+        self.stats.pop(removed, None)
+        if self.index >= len(self.proxies):
+            self.index = 0
+        self.save()
+        return True, f"Removed {mask_proxy(removed)}"
+
+    def reset_cooldowns(self):
+        for p in self.proxies:
+            st = self.stats.setdefault(p, self._default_stat())
+            st["consec_fails"] = 0
+            st["cooldown_until"] = 0.0
+            st["last_error"] = ""
+
+    def get_proxy(self, exclude=None, ignore_cooldown=False):
+        if PROXY_URL:
+            return PROXY_URL
+        if not self.proxies:
+            return ""
+        now = time.time()
+        exclude_set = set(exclude or [])
+        n = len(self.proxies)
+
+        # Round-robin among healthy, non-excluded proxies
+        for i in range(n):
+            idx = (self.index + i) % n
+            p = self.proxies[idx]
+            if p in exclude_set:
+                continue
+            st = self.stats.setdefault(p, self._default_stat())
+            if ignore_cooldown or st["cooldown_until"] <= now:
+                self.index = (idx + 1) % n
+                return p
+
+        # If all healthy are excluded/cooling, pick the one whose cooldown expires soonest
+        candidates = [p for p in self.proxies if p not in exclude_set] or self.proxies
+        best = min(candidates, key=lambda p: self.stats.setdefault(p, self._default_stat())["cooldown_until"])
+        return best
+
+    def report_success(self, proxy, latency=0.0):
+        if not proxy or proxy not in self.stats:
+            return
+        st = self.stats[proxy]
+        st["success"] += 1
+        st["consec_fails"] = 0
+        st["cooldown_until"] = 0.0
+        st["last_error"] = ""
+        if latency > 0:
+            if st["avg_latency"] == 0:
+                st["avg_latency"] = round(latency, 2)
+            else:
+                st["avg_latency"] = round((st["avg_latency"] * 0.7) + (latency * 0.3), 2)
+
+    def report_failure(self, proxy, reason="", status_code=None):
+        if not proxy or proxy not in self.stats:
+            return
+        st = self.stats[proxy]
+        st["fail"] += 1
+        st["consec_fails"] += 1
+        st["last_error"] = str(reason)[:80]
+        now = time.time()
+        if status_code in (429, 403):
+            st["rate_limits"] += 1
+            st["cooldown_until"] = now + PROXY_COOLDOWN_RATELIMIT
+            logger.warning(f"Proxy {mask_proxy(proxy)} cooled down ({PROXY_COOLDOWN_RATELIMIT}s) due to HTTP {status_code}")
+        elif st["consec_fails"] >= PROXY_MAX_CONSEC_FAILS:
+            # Escalate cooldown slightly on repeated failures (capped at 15 min)
+            duration = min(PROXY_COOLDOWN_NETWORK * (st["consec_fails"] - PROXY_MAX_CONSEC_FAILS + 1), 900)
+            st["cooldown_until"] = now + duration
+            logger.warning(f"Proxy {mask_proxy(proxy)} cooled down ({duration}s) after {st['consec_fails']} fails: {st['last_error']}")
+
+    def test_single(self, proxy, timeout=8):
+        t0 = time.time()
+        try:
+            resp = requests.get(
+                "https://api.ipify.org?format=json",
+                proxies={"http": proxy, "https": proxy},
+                timeout=timeout,
+            )
+            latency = round(time.time() - t0, 2)
+            if resp.status_code == 200:
+                ip = resp.json().get("ip", "unknown")
+                st = self.stats.setdefault(proxy, self._default_stat())
+                st["last_ip"] = ip
+                self.report_success(proxy, latency)
+                return True, ip, latency, ""
+            self.report_failure(proxy, f"HTTP {resp.status_code}", status_code=resp.status_code)
+            return False, "", latency, f"HTTP {resp.status_code}"
+        except Exception as e:
+            latency = round(time.time() - t0, 2)
+            err = str(e)[:60]
+            self.report_failure(proxy, err)
+            return False, "", latency, err
+
+    def get_summary_lines(self):
+        now = time.time()
+        lines = []
+        for idx, p in enumerate(self.proxies, 1):
+            st = self.stats.setdefault(p, self._default_stat())
+            cd_left = int(max(0, st["cooldown_until"] - now))
+            if cd_left > 0:
+                status = f"⏳ Cooldown ({cd_left}s)"
+            elif st["fail"] > 0 and st["success"] == 0:
+                status = "❌ Fail"
+            else:
+                status = "✅ OK"
+            lat = f"{st['avg_latency']}s" if st["avg_latency"] else "-"
+            ip = st["last_ip"] or "-"
+            lines.append(
+                f"{idx}. `{mask_proxy(p)}` — {status}\n"
+                f"   OK:{st['success']} | Fail:{st['fail']} | 429/403:{st['rate_limits']} | Lat:{lat} | IP:`{ip}`"
+            )
+        return lines
+
+proxy_manager = ProxyManager(PROXY_LIST)
+
+def get_next_proxy(exclude=None):
+    return proxy_manager.get_proxy(exclude=exclude)
 
 def make_signature(payload_without_sig_and_ts):
     filtered = {k: v for k, v in payload_without_sig_and_ts.items() if v != "" and v is not None}
@@ -297,6 +495,10 @@ class GameBot:
         self.vip_status = ""
         self.current_domain = get_current_domain()
         self.domain_switched = False
+        self.proxy = ""
+        self.user_agent = get_random_user_agent()
+        self.is_proxy_error = False
+        self.last_status_code = None
 
     def _base_headers(self):
         origin = "https://" + self.current_domain
@@ -307,7 +509,7 @@ class GameBot:
             "Referer": origin + "/",
             "ar-origin": origin,
             "x-app-type": "H5",
-            "User-Agent": "Mozilla/5.0 (Linux; Android 16; Pixel 10) AppleWebKit/537.36 (KHTML, like Gecko) Edg/153.0.0.0 Mobile Safari/537.36",
+            "User-Agent": self.user_agent,
         }
         if self.token:
             headers["Authorization"] = f"{self.token_header}{self.token}"
@@ -316,15 +518,29 @@ class GameBot:
     def _post(self, endpoint, extra_data=None, timeout=15):
         url = f"{API_BASE_URL}/{endpoint}"
         payload = build_signed_payload(extra_data or {})
-        resp = self.session.post(url, json=payload, headers=self._base_headers(), timeout=timeout)
-        return resp.json()
+        t0 = time.time()
+        try:
+            resp = self.session.post(url, json=payload, headers=self._base_headers(), timeout=timeout)
+            latency = time.time() - t0
+            self.last_status_code = resp.status_code
+            if resp.status_code in (403, 429):
+                self.is_proxy_error = True
+                proxy_manager.report_failure(self.proxy, f"HTTP {resp.status_code}", status_code=resp.status_code)
+                return {"code": -resp.status_code, "msg": f"HTTP {resp.status_code} rate-limit/block"}
+            resp.raise_for_status()
+            proxy_manager.report_success(self.proxy, latency)
+            return resp.json()
+        except (requests.exceptions.ProxyError, requests.exceptions.ConnectTimeout, requests.exceptions.ReadTimeout, requests.exceptions.ConnectionError) as e:
+            self.is_proxy_error = True
+            proxy_manager.report_failure(self.proxy, str(e)[:80])
+            raise
 
-    def setup(self):
+    def setup(self, exclude_proxies=None):
         try:
             self.session = requests.Session()
-            proxy = get_next_proxy()
-            if proxy:
-                self.session.proxies.update({"http": proxy, "https": proxy})
+            self.proxy = proxy_manager.get_proxy(exclude=exclude_proxies)
+            if self.proxy:
+                self.session.proxies.update({"http": self.proxy, "https": self.proxy})
             return True
         except Exception as e:
             self.reason = "Session error: " + str(e)[:60]
@@ -354,13 +570,14 @@ class GameBot:
                 "username": normalize_phone(self.phone),
             }
 
-            if REQUEST_DELAY > 0:
+            delay = get_jitter_delay(REQUEST_DELAY)
+            if delay > 0:
                 slept = 0.0
-                while slept < REQUEST_DELAY:
+                while slept < delay:
                     if self.check_stop():
                         self.reason = "Stopped"
                         return False
-                    step = min(0.1, REQUEST_DELAY - slept)
+                    step = min(0.1, delay - slept)
                     time.sleep(step)
                     slept += step
 
@@ -428,7 +645,8 @@ class GameBot:
                     if str(v_id) == str(self.vip_next_level):
                         self.vip_bet_progress = f"{cur_exp}/{upg}"
                     if item.get("upgradeStatus") == 1:
-                        rewards.append(f"VIP{v_id} Ready")
+                        amt = str(VIP_REWARDS.get(int(v_id), {}).get("level_up", 0)) if str(v_id).isdigit() else "0"
+                        rewards.append({"type": f"VIP{v_id} Level Up", "amount": amt, "status": "Receive"})
                 self.vip_level_up_rewards = rewards
         except Exception as e:
             logger.warning("VIP API error: " + str(e)[:60])
@@ -946,10 +1164,11 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
         start_time = time.time()
         attempt = 1
-        max_attempts = 2
+        max_attempts = 3
         result = None
         is_retry = False
         switched_in_session = False
+        tried_proxies = []
 
         while attempt <= max_attempts:
             if STOP_NOW:
@@ -957,9 +1176,11 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             bot = GameBot(phone, password)
             try:
-                if not bot.setup():
-                    result = {"type": "failed", "phone": phone, "reason": bot.reason}
+                if not bot.setup(exclude_proxies=tried_proxies):
+                    result = {"type": "failed", "phone": phone, "reason": bot.reason, "is_proxy_error": True}
                 else:
+                    if bot.proxy:
+                        tried_proxies.append(bot.proxy)
                     if bot.fast_login():
                         bot.get_all_details_real()
                         result = {
@@ -986,7 +1207,12 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                             switched_in_session = True
                             domain_switches += 1
                     else:
-                        result = {"type": "failed", "phone": phone, "reason": bot.reason}
+                        result = {
+                            "type": "failed",
+                            "phone": phone,
+                            "reason": bot.reason,
+                            "is_proxy_error": bot.is_proxy_error,
+                        }
                         if bot.domain_switched:
                             switched_in_session = True
                             domain_switches += 1
@@ -996,7 +1222,7 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     bot.close()
                 except:
                     pass
-                result = {"type": "failed", "phone": phone, "reason": "Crash: " + str(e)[:60]}
+                result = {"type": "failed", "phone": phone, "reason": "Crash: " + str(e)[:60], "is_proxy_error": False}
 
             if result["type"] == "failed":
                 reason = result.get("reason", "")
@@ -1005,31 +1231,40 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     result["skip"] = True
                     break
 
-                if ("Page not loaded" in reason or "Page load" in reason or "timeout" in reason.lower() or 
+                is_net_or_proxy = result.get("is_proxy_error") or (
+                    "Page not loaded" in reason or "Page load" in reason or "timeout" in reason.lower() or
                     "net::" in reason or "err_" in reason.lower() or "connection" in reason.lower() or
                     "network" in reason.lower() or "dns" in reason.lower() or "session not created" in reason.lower() or
-                    "All domains failed" in reason):
-                    if attempt < max_attempts:
-                        attempt += 1
-                        is_retry = True
-                        retry_count += 1
+                    "proxy" in reason.lower() or "429" in reason or "403" in reason or
+                    "All domains failed" in reason
+                )
 
+                if is_net_or_proxy and attempt < max_attempts:
+                    attempt += 1
+                    is_retry = True
+                    retry_count += 1
+
+                    # First retry: switch proxy only. Later retry: also switch domain.
+                    if attempt >= max_attempts:
                         new_domain = switch_domain()
                         domain_switches += 1
                         switched_in_session = True
+                        switch_note = "🌐 Switched Proxy + Domain: " + new_domain
+                    else:
+                        switch_note = "🛡 Switched to fresh healthy proxy"
 
-                        try:
-                            await update.message.reply_text(
-                                "🔄 [" + str(batch_num) + "/" + str(process_count) + "] | Total: [" + str(actual) + "/" + str(total) + "]\n"
-                                "📱 " + phone + "\n"
-                                "⚠️ " + reason + "\n"
-                                "🌐 Switched to: " + new_domain + "\n"
-                                "🔁 Retrying (Attempt " + str(attempt) + "/" + str(max_attempts) + ")..."
-                            )
-                        except:
-                            pass
-                        time.sleep(2)
-                        continue
+                    try:
+                        await update.message.reply_text(
+                            "🔄 [" + str(batch_num) + "/" + str(process_count) + "] | Total: [" + str(actual) + "/" + str(total) + "]\n"
+                            "📱 " + phone + "\n"
+                            "⚠️ " + reason + "\n"
+                            + switch_note + "\n"
+                            "🔁 Retrying (Attempt " + str(attempt) + "/" + str(max_attempts) + ")..."
+                        )
+                    except:
+                        pass
+                    time.sleep(1.5)
+                    continue
 
                 break
             else:
@@ -1314,6 +1549,60 @@ async def button_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await clear_all_cmd(update, context)
 
 
+# ============================
+# PROXY MANAGEMENT COMMANDS
+# ============================
+
+async def proxies_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    lines = proxy_manager.get_summary_lines()
+    if not lines:
+        await update.message.reply_text("📭 Koi proxy configured nahi hai! `/addproxy <url>` se add karo.", parse_mode="Markdown")
+        return
+    msg = f"🛡 **Proxy Status ({len(lines)} total)**\n\n" + "\n\n".join(lines)
+    msg += "\n\nCommands: `/testproxies` | `/addproxy <url>` | `/removeproxy <num>` | `/resetproxies`"
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def testproxies_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not proxy_manager.proxies:
+        await update.message.reply_text("📭 Koi proxy list mein nahi hai!")
+        return
+    await update.message.reply_text(f"⏳ Testing {len(proxy_manager.proxies)} proxies (live IP & latency check)...")
+    working = 0
+    results = []
+    for idx, p in enumerate(list(proxy_manager.proxies), 1):
+        ok, ip, lat, err = await asyncio.to_thread(proxy_manager.test_single, p)
+        if ok:
+            working += 1
+            results.append(f"{idx}. `{mask_proxy(p)}` → ✅ `{ip}` ({lat}s)")
+        else:
+            results.append(f"{idx}. `{mask_proxy(p)}` → ❌ {err} ({lat}s)")
+    msg = f"🧪 **Proxy Test Report: {working}/{len(proxy_manager.proxies)} Working**\n\n" + "\n".join(results)
+    await update.message.reply_text(msg, parse_mode="Markdown")
+
+async def addproxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: `/addproxy http://user:pass@ip:port`", parse_mode="Markdown")
+        return
+    ok, msg = proxy_manager.add_proxy(context.args[0])
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+async def removeproxy_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if not context.args:
+        await update.message.reply_text("Usage: `/removeproxy <number>` (see `/proxies`)", parse_mode="Markdown")
+        return
+    try:
+        num = int(context.args[0])
+    except ValueError:
+        await update.message.reply_text("❌ Valid number daalo!")
+        return
+    ok, msg = proxy_manager.remove_proxy(num)
+    await update.message.reply_text(("✅ " if ok else "❌ ") + msg)
+
+async def resetproxies_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    proxy_manager.reset_cooldowns()
+    await update.message.reply_text("✅ Sabhi proxies ke cooldown aur fail counts reset ho gaye!")
+
+
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if update and update.effective_message:
@@ -1351,6 +1640,11 @@ def main():
     app.add_handler(CommandHandler("menu", menu_cmd))
     app.add_handler(CommandHandler("speed", speed_cmd))
     app.add_handler(CommandHandler("clearall", clear_all_cmd))
+    app.add_handler(CommandHandler("proxies", proxies_cmd))
+    app.add_handler(CommandHandler("testproxies", testproxies_cmd))
+    app.add_handler(CommandHandler("addproxy", addproxy_cmd))
+    app.add_handler(CommandHandler("removeproxy", removeproxy_cmd))
+    app.add_handler(CommandHandler("resetproxies", resetproxies_cmd))
     app.add_handler(CallbackQueryHandler(speed_callback, pattern="^speed_"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, button_text_handler))
     app.add_error_handler(error_handler)
