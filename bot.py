@@ -11,8 +11,8 @@ import json
 import hashlib
 import uuid
 from datetime import datetime, date
-from telegram import Update
-from telegram.ext import Application, CommandHandler, ContextTypes
+from telegram import Update, ReplyKeyboardMarkup, InlineKeyboardMarkup, InlineKeyboardButton
+from telegram.ext import Application, CommandHandler, CallbackQueryHandler, MessageHandler, ContextTypes, filters
 
 BOT_TOKEN = "9287958720:AAGLWsL5ky1ObXPNe5bvS3OoK1SvT_kFJtE"
 STOP_NOW = False
@@ -1056,6 +1056,110 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(report)
 
 
+# ============================
+# BOTTOM BUTTONS & SPEED MENU
+# ============================
+
+SPEED_PRESETS = {
+    "speed_vfast":  ("Very Fast", 0.3, "2–3 accounts/sec"),
+    "speed_fast":   ("Fast",      0.7, "1–1.5 accounts/sec"),
+    "speed_medium": ("Medium",    1.0, "1 account/sec"),
+    "speed_normal": ("Normal",    2.0, "1 account / 2 sec (Recommended)"),
+    "speed_safe":   ("Safe",      3.5, "1 account / 3.5 sec (Extra Safe)"),
+}
+
+def get_main_keyboard():
+    return ReplyKeyboardMarkup(
+        [
+            ["🚀 Start Login", "🛑 Stop"],
+            ["📊 Status", "⚡ Speed"],
+            ["✅ Success", "💰 Balance"],
+            ["👑 VIP", "🧹 Clear All"],
+        ],
+        resize_keyboard=True,
+        is_persistent=True,
+    )
+
+def get_speed_inline_menu():
+    buttons = [
+        [InlineKeyboardButton("⚡ Very Fast (0.3s) — 2–3/sec", callback_data="speed_vfast")],
+        [InlineKeyboardButton("🔥 Fast (0.7s) — 1–1.5/sec", callback_data="speed_fast")],
+        [InlineKeyboardButton("⚖️ Medium (1.0s) — 1/sec", callback_data="speed_medium")],
+        [InlineKeyboardButton("🐢 Normal (2.0s) — Recommended", callback_data="speed_normal")],
+        [InlineKeyboardButton("🛡 Safe (3.5s) — Extra Safe", callback_data="speed_safe")],
+    ]
+    return InlineKeyboardMarkup(buttons)
+
+async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"🎮 Menu ready!\n⚡ Current Speed Delay: `{REQUEST_DELAY}s`\nNeeche buttons use karo:",
+        reply_markup=get_main_keyboard(),
+        parse_mode="Markdown",
+    )
+
+async def speed_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"⚡ **Speed Select Karo**\nAbhi set hai: `{REQUEST_DELAY}s` delay",
+        reply_markup=get_speed_inline_menu(),
+        parse_mode="Markdown",
+    )
+
+async def speed_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global REQUEST_DELAY
+    query = update.callback_query
+    await query.answer()
+    key = query.data
+    if key in SPEED_PRESETS:
+        label, delay, desc = SPEED_PRESETS[key]
+        REQUEST_DELAY = delay
+        await query.edit_message_text(
+            f"✅ Speed Updated!\n\n"
+            f"⚡ Mode: **{label}**\n"
+            f"⏱ Delay: `{delay}s`\n"
+            f"ℹ️ {desc}",
+            parse_mode="Markdown",
+        )
+
+async def clear_all_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global STOP_NOW, REQUEST_DELAY
+    STOP_NOW = True
+    REQUEST_DELAY = 2.0
+    try:
+        save_user_data({})
+        save_success_history({})
+    except Exception:
+        pass
+    await update.message.reply_text(
+        "🧹 **All Data Cleared!**\n\n"
+        "• Firebase URL reset\n"
+        "• Skip count reset\n"
+        "• Success history deleted\n"
+        "• Speed reset to Normal (`2.0s`)\n\n"
+        "Bot ab bilkul fresh hai! Naya URL dalo: `/setfirebase <url>`",
+        reply_markup=get_main_keyboard(),
+        parse_mode="Markdown",
+    )
+
+async def button_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    text = (update.message.text or "").strip()
+    if text == "🚀 Start Login":
+        await login_cmd(update, context)
+    elif text == "🛑 Stop":
+        await stop_cmd(update, context)
+    elif text == "📊 Status":
+        await status_cmd(update, context)
+    elif text == "⚡ Speed":
+        await speed_cmd(update, context)
+    elif text == "✅ Success":
+        await success_cmd(update, context)
+    elif text == "💰 Balance":
+        await balance_cmd(update, context)
+    elif text == "👑 VIP":
+        await vip_cmd(update, context)
+    elif text == "🧹 Clear All":
+        await clear_all_cmd(update, context)
+
+
 async def error_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     try:
         if update and update.effective_message:
@@ -1090,6 +1194,11 @@ def main():
     app.add_handler(CommandHandler("vip", vip_cmd))
     app.add_handler(CommandHandler("nobalance", nobalance_cmd))
     app.add_handler(CommandHandler("clearsuccess", clearsuccess_cmd))
+    app.add_handler(CommandHandler("menu", menu_cmd))
+    app.add_handler(CommandHandler("speed", speed_cmd))
+    app.add_handler(CommandHandler("clearall", clear_all_cmd))
+    app.add_handler(CallbackQueryHandler(speed_callback, pattern="^speed_"))
+    app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, button_text_handler))
     app.add_error_handler(error_handler)
 
     print("✅ Ready! Use /start for commands.")
