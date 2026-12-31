@@ -1196,16 +1196,29 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         phone = user["phone"]
         password = user["password"]
 
+        status_msg = None
+        current_dom = get_current_domain()
         try:
-            current_dom = get_current_domain()
-            await update.message.reply_text(
-                "🔄 [" + str(batch_num) + "/" + str(process_count) + "] | Total: [" + str(actual) + "/" + str(total) + "]\n"
-                "🌐 Domain: " + current_dom + "\n"
-                "📱 Phone: " + phone + "\n"
-                "⏳ Starting login..."
+            status_msg = await update.message.reply_text(
+                f"🔄 [{batch_num}/{process_count}] | Total: [{actual}/{total}]\n"
+                f"🌐 Domain: {current_dom}\n"
+                f"📱 Phone: {phone}\n"
+                f"⏳ [▓▓▓░░░░░░░] 30% • Checking login..."
             )
-        except:
+        except Exception:
             pass
+
+        async def _update_status_msg(text):
+            if status_msg:
+                try:
+                    await status_msg.edit_text(text)
+                    return
+                except Exception:
+                    pass
+            try:
+                await update.message.reply_text(text)
+            except Exception:
+                pass
 
         start_time = time.time()
         attempt = 1
@@ -1298,17 +1311,15 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     else:
                         switch_note = "🛡 Switched to fresh healthy proxy"
 
-                    try:
-                        await update.message.reply_text(
-                            "🔄 [" + str(batch_num) + "/" + str(process_count) + "] | Total: [" + str(actual) + "/" + str(total) + "]\n"
-                            "📱 " + phone + "\n"
-                            "⚠️ " + reason + "\n"
-                            + switch_note + "\n"
-                            "🔁 Retrying (Attempt " + str(attempt) + "/" + str(max_attempts) + ")..."
-                        )
-                    except:
-                        pass
-                    time.sleep(1.5)
+                    await _update_status_msg(
+                        f"🔄 [{batch_num}/{process_count}] | Total: [{actual}/{total}]\n"
+                        f"🌐 Domain: {get_current_domain()}\n"
+                        f"📱 Phone: {phone}\n"
+                        f"⏳ [▓▓▓▓▓░░░░░] 55% • Retrying ({attempt}/{max_attempts})\n"
+                        f"⚠️ {reason}\n"
+                        f"{switch_note}"
+                    )
+                    time.sleep(0.8)
                     continue
 
                 break
@@ -1337,69 +1348,53 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             else:
                 vip_summary = "\n   ❌ No VIP rewards"
 
-            retry_msg = "\n   🔁 Retried: Yes" if is_retry else ""
-            domain_msg = "\n   🌐 Domain: " + result.get("domain", get_current_domain()) if result.get("domain") else ""
-            switch_msg = "\n   🔄 Domain Switched: Yes" if switched_in_session else ""
+            retry_msg = " • 🔁 Retried" if is_retry else ""
+            switch_msg = " • 🔄 Domain Switched" if switched_in_session else ""
+            dom_used = result.get("domain", get_current_domain())
 
             msg = (
-                "✅ [" + str(batch_num) + "/" + str(process_count) + "] | Total: [" + str(actual) + "/" + str(total) + "]\n"
-                "═══════════════════════════════════\n"
-                "✅     L O G I N   S U C C E S S     ✅\n"
-                "⏱️ " + str(round(elapsed, 1)) + " sec" + retry_msg + domain_msg + switch_msg + "\n"
-                "═══════════════════════════════════\n\n"
-                "📱 Phone: " + result["phone"] + "\n"
-                "🔑 Pass:  " + result["password"] + "\n\n"
-            )
-
-            msg += (
-                "💰 BALANCE:\n"
-                "   Total: " + result["balance"] + "\n"
+                f"✅ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
+                f"🌐 Domain: {dom_used}{retry_msg}{switch_msg}\n"
+                f"📱 Phone: {result['phone']}\n"
+                f"👉 Password: {result['password']}\n"
+                f"✅ Login: SUCCESS\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"💰 Balance: {result['balance']}\n"
             )
             if result.get("withdrawable") and result["withdrawable"] != "N/A":
-                msg += "   Withdrawable: " + result["withdrawable"] + "\n"
+                msg += f"💵 Withdrawable: {result['withdrawable']}\n"
             if result.get("safe") and result["safe"] != "N/A":
-                msg += "   Safe: " + result["safe"] + "\n"
+                msg += f"🛡 Safe: {result['safe']}\n"
             if result.get("arwallet") and result["arwallet"] != "N/A":
-                msg += "   ARWallet: " + result["arwallet"] + "\n"
-            msg += "\n"
+                msg += f"💳 ARWallet: {result['arwallet']}\n"
 
             if result.get("vip_status"):
-                msg += "👑 VIP STATUS:\n   " + result["vip_status"] + "\n"
+                msg += f"👑 VIP: {result['vip_status']}\n"
             else:
-                msg += (
-                    "👑 VIP:\n"
-                    "   Level: VIP " + result["vip_level"] + "\n"
-                )
+                msg += f"👑 VIP: Level {result['vip_level']}"
                 if result.get("vip_bet_progress"):
-                    msg += "   Bet: " + result["vip_bet_progress"] + "\n"
+                    msg += f" | Bet: {result['vip_bet_progress']}"
+                msg += "\n"
 
             if result.get("total_exp") and result["total_exp"] != "0":
-                msg += "\n   📊 Total EXP: " + result["total_exp"] + "\n"
+                msg += f"📊 Total EXP: {result['total_exp']}\n"
             if result.get("payout_days") and result["payout_days"] != "0":
-                msg += "   📅 Payout: " + result["payout_days"] + " Days\n"
+                msg += f"📅 Payout: {result['payout_days']} Days\n"
 
-            msg += "\n   🎁 VIP REWARDS:" + vip_summary + "\n\n"
+            msg += f"🎁 VIP Rewards:{vip_summary}\n"
 
             if result["first_deposit"]:
-                msg += "🎉 FIRST DEPOSIT (CLAIM AVAILABLE):\n"
-                for dep in result["first_deposit"]:
-                    msg += "   " + dep + "\n"
-                msg += "\n"
+                msg += "🎉 First Deposit: " + ", ".join(result["first_deposit"]) + "\n"
             else:
-                msg += "🎉 FIRST DEPOSIT: None available\n\n"
+                msg += "🎉 First Deposit: None\n"
 
             msg += (
-                "💳 PAYMENT:\n"
-                "   UPI:  " + result["upi"] + "\n"
-                "   Bank: " + result["bank"] + "\n\n"
-                "═══════════════════════════════════"
+                f"💳 UPI: {result['upi']} | Bank: {result['bank']}\n"
+                f"━━━━━━━━━━━━━━━━━━━\n"
+                f"▓▓▓▓▓▓▓▓▓▓ 100%"
             )
 
-            try:
-                await update.message.reply_text(msg, reply_markup=get_main_keyboard())
-            except Exception as e:
-                logger.error("Send success error: " + str(e))
-                pass
+            await _update_status_msg(msg)
 
         elif result["type"] == "failed":
             failed_list.append(result)
@@ -1407,28 +1402,24 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
             if result.get("skip") or "SKIP" in reason or "locked" in reason.lower() or "wrong" in reason.lower():
                 skipped_list.append(result)
-                try:
-                    await update.message.reply_text(
-                        "⏭️ [" + str(batch_num) + "/" + str(process_count) + "] | Total: [" + str(actual) + "/" + str(total) + "]\n"
-                        "📱 " + phone + "\n"
-                        "❌ " + reason + "\n"
-                        "⏱️ " + str(round(elapsed, 1)) + " sec → SKIPPED (Wrong Pass/Locked)"
-                    )
-                except:
-                    pass
+                await _update_status_msg(
+                    f"⏭ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
+                    f"🌐 Domain: {get_current_domain()}\n"
+                    f"📱 Phone: {phone}\n"
+                    f"👉 Password: {password}\n"
+                    f"❌ Status: SKIPPED (Wrong Pass / Locked)\n"
+                    f"💬 {reason}"
+                )
             else:
-                try:
-                    retry_info = "\n   🔁 Retried: Yes (until success)" if is_retry else ""
-                    switch_info = "\n   🔄 Domain Switched: Yes" if switched_in_session else ""
-                    await update.message.reply_text(
-                        "❌ [" + str(batch_num) + "/" + str(process_count) + "] | Total: [" + str(actual) + "/" + str(total) + "]\n"
-                        "📱 " + phone + "\n"
-                        "❌ " + reason + "\n"
-                        "⏱️ " + str(round(elapsed, 1)) + " sec" + retry_info + switch_info + "\n"
-                        "   (Will retry in next /login run)"
-                    )
-                except:
-                    pass
+                retry_info = " • 🔁 Retried" if is_retry else ""
+                switch_info = " • 🔄 Domain Switched" if switched_in_session else ""
+                await _update_status_msg(
+                    f"❌ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
+                    f"🌐 Domain: {get_current_domain()}{retry_info}{switch_info}\n"
+                    f"📱 Phone: {phone}\n"
+                    f"⚠️ Status: FAILED (Will retry next run)\n"
+                    f"💬 {reason}"
+                )
 
         if processed_count % 5 == 0 or idx == len(to_process) - 1:
             try:
