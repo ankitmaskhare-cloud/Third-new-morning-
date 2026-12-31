@@ -180,21 +180,27 @@ def clear_user_success(user_id):
         history[user_id_str] = []
         save_success_history(history)
 
-def fetch_firebase_detailed(url):
-    try:
-        if not url.endswith(".json"):
-            url = url.rstrip("/") + "/.json"
-        resp = requests.get(url, timeout=(15, 60))
-        if resp.status_code != 200:
-            return None, f"HTTP {resp.status_code}", len(resp.content)
-        size_bytes = len(resp.content)
-        return resp.json(), None, size_bytes
-    except requests.Timeout:
-        return None, "Download timeout (server slow or file too big)", 0
-    except ValueError:
-        return None, "Invalid JSON response from Firebase URL", 0
-    except Exception as e:
-        return None, str(e)[:120], 0
+def fetch_firebase_detailed(url, retries=3):
+    if not url.endswith(".json"):
+        url = url.rstrip("/") + "/.json"
+    last_err = "Unknown error"
+    headers = {"User-Agent": "Mozilla/5.0", "Connection": "close"}
+    for attempt in range(1, retries + 1):
+        try:
+            resp = requests.get(url, headers=headers, timeout=(15, 60))
+            if resp.status_code != 200:
+                return None, f"HTTP {resp.status_code}", len(resp.content)
+            size_bytes = len(resp.content)
+            return resp.json(), None, size_bytes
+        except requests.Timeout:
+            last_err = "Download timeout (server slow or file too big)"
+        except ValueError:
+            return None, "Invalid JSON response from Firebase URL", 0
+        except Exception as e:
+            last_err = str(e)[:120]
+        if attempt < retries:
+            time.sleep(2)
+    return None, last_err, 0
 
 def fetch_firebase(url):
     data, _, _ = fetch_firebase_detailed(url)
