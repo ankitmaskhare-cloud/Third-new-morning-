@@ -222,6 +222,7 @@ def parse_balance(balance_str):
 
 API_BASE_URL = "https://api.yaarwapi62in.com/api/webapi"
 REQUEST_DELAY = 2.0  # Seconds between each login request
+MAX_WORKERS = 3      # Parallel accounts (1, 3, 5, or 10 max)
 PROXY_URL = ""       # Optional single proxy override
 PROXY_LIST = [
     "http://bxynddpn:zbvctz2ebxyz@45.38.107.97:6014",
@@ -1171,275 +1172,281 @@ async def login_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     processed_count = 0
     domain_switches = 0
 
-    for idx, user in enumerate(to_process):
-        if STOP_NOW:
-            await update.message.reply_text("🛑 STOPPED by user!")
-            break
+    sem = asyncio.Semaphore(max(1, min(10, MAX_WORKERS)))
+    state_lock = asyncio.Lock()
 
-        if idx > 0 and idx % 10 == 0:
-            try:
-                await update.message.reply_text(
-                    "🧹 Chrome cleanup after " + str(idx) + " IDs...\n"
-                    "   Memory cleanup in progress..."
-                )
-            except:
-                pass
-            gc.collect()
-            time.sleep(2)
-            try:
-                await update.message.reply_text("✅ Cleanup done! Continuing...")
-            except:
-                pass
-
-        actual = skip_count + idx + 1
-        batch_num = idx + 1
-        phone = user["phone"]
-        password = user["password"]
-
-        status_msg = None
-        current_dom = get_current_domain()
-        try:
-            status_msg = await update.message.reply_text(
-                f"🔄 [{batch_num}/{process_count}] | Total: [{actual}/{total}]\n"
-                f"🌐 Domain: {current_dom}\n"
-                f"📱 Phone: {phone}\n"
-                f"⏳ [▓▓▓░░░░░░░] 30% • Checking login..."
-            )
-        except Exception:
-            pass
-
-        async def _update_status_msg(text):
-            if status_msg:
-                try:
-                    await status_msg.edit_text(text)
-                    return
-                except Exception:
-                    pass
-            try:
-                await update.message.reply_text(text)
-            except Exception:
-                pass
-
-        start_time = time.time()
-        attempt = 1
-        max_attempts = 3
-        result = None
-        is_retry = False
-        switched_in_session = False
-        tried_proxies = []
-
-        while attempt <= max_attempts:
-            if STOP_NOW:
-                break
-
+    async def _run_bot_attempt(phone, password, tried_proxies):
+        def _sync_work():
             bot = GameBot(phone, password)
             try:
                 if not bot.setup(exclude_proxies=tried_proxies):
-                    result = {"type": "failed", "phone": phone, "reason": bot.reason, "is_proxy_error": True}
+                    return {"type": "failed", "phone": phone, "reason": bot.reason, "is_proxy_error": True}, None, False
+                used_proxy = bot.proxy
+                if bot.fast_login():
+                    bot.get_all_details_real()
+                    res = {
+                        "type": "success",
+                        "phone": phone,
+                        "password": password,
+                        "balance": bot.wallet,
+                        "withdrawable": bot.withdrawable,
+                        "vip_level": bot.vip_level,
+                        "vip_next_level": bot.vip_next_level,
+                        "vip_status": bot.vip_status,
+                        "vip_bet_progress": bot.vip_bet_progress,
+                        "vip_level_up_rewards": bot.vip_level_up_rewards,
+                        "total_exp": bot.total_exp,
+                        "payout_days": bot.payout_days,
+                        "first_deposit": bot.first_deposit,
+                        "upi": bot.upi_status,
+                        "bank": bot.bank_status,
+                        "arwallet": bot.arwallet,
+                        "safe": bot.safe_balance,
+                        "domain": bot.current_domain,
+                    }
+                    return res, used_proxy, bot.domain_switched
                 else:
-                    if bot.proxy:
-                        tried_proxies.append(bot.proxy)
-                    if bot.fast_login():
-                        bot.get_all_details_real()
-                        result = {
-                            "type": "success",
-                            "phone": phone,
-                            "password": password,
-                            "balance": bot.wallet,
-                            "withdrawable": bot.withdrawable,
-                            "vip_level": bot.vip_level,
-                            "vip_next_level": bot.vip_next_level,
-                            "vip_status": bot.vip_status,
-                            "vip_bet_progress": bot.vip_bet_progress,
-                            "vip_level_up_rewards": bot.vip_level_up_rewards,
-                            "total_exp": bot.total_exp,
-                            "payout_days": bot.payout_days,
-                            "first_deposit": bot.first_deposit,
-                            "upi": bot.upi_status,
-                            "bank": bot.bank_status,
-                            "arwallet": bot.arwallet,
-                            "safe": bot.safe_balance,
-                            "domain": bot.current_domain
-                        }
-                        if bot.domain_switched:
-                            switched_in_session = True
-                            domain_switches += 1
-                    else:
-                        result = {
-                            "type": "failed",
-                            "phone": phone,
-                            "reason": bot.reason,
-                            "is_proxy_error": bot.is_proxy_error,
-                        }
-                        if bot.domain_switched:
-                            switched_in_session = True
-                            domain_switches += 1
-                bot.close()
+                    return {
+                        "type": "failed",
+                        "phone": phone,
+                        "reason": bot.reason,
+                        "is_proxy_error": bot.is_proxy_error,
+                    }, used_proxy, bot.domain_switched
             except Exception as e:
+                return {"type": "failed", "phone": phone, "reason": "Crash: " + str(e)[:60], "is_proxy_error": False}, None, False
+            finally:
                 try:
                     bot.close()
-                except:
+                except Exception:
                     pass
-                result = {"type": "failed", "phone": phone, "reason": "Crash: " + str(e)[:60], "is_proxy_error": False}
+        return await asyncio.to_thread(_sync_work)
 
-            if result["type"] == "failed":
-                reason = result.get("reason", "")
+    async def process_one(idx, user):
+        nonlocal retry_count, processed_count, domain_switches
+        async with sem:
+            if STOP_NOW:
+                return
 
-                if "SKIP" in reason or "locked" in reason.lower() or "wrong" in reason.lower() or "disabled" in reason.lower():
-                    result["skip"] = True
-                    break
+            actual = skip_count + idx + 1
+            batch_num = idx + 1
+            phone = user["phone"]
+            password = user["password"]
 
-                is_net_or_proxy = result.get("is_proxy_error") or (
-                    "Page not loaded" in reason or "Page load" in reason or "timeout" in reason.lower() or
-                    "net::" in reason or "err_" in reason.lower() or "connection" in reason.lower() or
-                    "network" in reason.lower() or "dns" in reason.lower() or "session not created" in reason.lower() or
-                    "proxy" in reason.lower() or "429" in reason or "403" in reason or
-                    "All domains failed" in reason
-                )
-
-                if is_net_or_proxy and attempt < max_attempts:
-                    attempt += 1
-                    is_retry = True
-                    retry_count += 1
-
-                    # First retry: switch proxy only. Later retry: also switch domain.
-                    if attempt >= max_attempts:
-                        new_domain = switch_domain()
-                        domain_switches += 1
-                        switched_in_session = True
-                        switch_note = "🌐 Switched Proxy + Domain: " + new_domain
-                    else:
-                        switch_note = "🛡 Switched to fresh healthy proxy"
-
-                    await _update_status_msg(
-                        f"🔄 [{batch_num}/{process_count}] | Total: [{actual}/{total}]\n"
-                        f"🌐 Domain: {get_current_domain()}\n"
-                        f"📱 Phone: {phone}\n"
-                        f"⏳ [▓▓▓▓▓░░░░░] 55% • Retrying ({attempt}/{max_attempts})\n"
-                        f"⚠️ {reason}\n"
-                        f"{switch_note}"
-                    )
-                    time.sleep(0.8)
-                    continue
-
-                break
-            else:
-                break
-
-        elapsed = time.time() - start_time
-        processed_count += 1
-
-        if result["type"] == "success":
-            add_success(user_id, result)
-            success_list.append(result)
-
-            vip_summary = ""
-            if result.get("vip_level_up_rewards"):
-                for reward in result["vip_level_up_rewards"]:
-                    r_type = reward.get("type", "Level Up")
-                    amt = reward.get("amount", "0")
-                    status = reward.get("status", "Unknown")
-                    if status == "Receive":
-                        vip_summary += "\n   🟢 " + r_type + ": ₹" + amt + " | Receive (GREEN)"
-                    elif status == "Received":
-                        vip_summary += "\n   ⬜ " + r_type + ": ₹" + amt + " | Received (Done)"
-                    else:
-                        vip_summary += "\n   ❓ " + r_type + ": ₹" + amt + " | " + status
-            else:
-                vip_summary = "\n   ❌ No VIP rewards"
-
-            retry_msg = " • 🔁 Retried" if is_retry else ""
-            switch_msg = " • 🔄 Domain Switched" if switched_in_session else ""
-            dom_used = result.get("domain", get_current_domain())
-
-            msg = (
-                f"✅ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
-                f"🌐 Domain: {dom_used}{retry_msg}{switch_msg}\n"
-                f"📱 Phone: {result['phone']}\n"
-                f"👉 Password: {result['password']}\n"
-                f"✅ Login: SUCCESS\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"💰 Balance: {result['balance']}\n"
-            )
-            if result.get("withdrawable") and result["withdrawable"] != "N/A":
-                msg += f"💵 Withdrawable: {result['withdrawable']}\n"
-            if result.get("safe") and result["safe"] != "N/A":
-                msg += f"🛡 Safe: {result['safe']}\n"
-            if result.get("arwallet") and result["arwallet"] != "N/A":
-                msg += f"💳 ARWallet: {result['arwallet']}\n"
-
-            if result.get("vip_status"):
-                msg += f"👑 VIP: {result['vip_status']}\n"
-            else:
-                msg += f"👑 VIP: Level {result['vip_level']}"
-                if result.get("vip_bet_progress"):
-                    msg += f" | Bet: {result['vip_bet_progress']}"
-                msg += "\n"
-
-            if result.get("total_exp") and result["total_exp"] != "0":
-                msg += f"📊 Total EXP: {result['total_exp']}\n"
-            if result.get("payout_days") and result["payout_days"] != "0":
-                msg += f"📅 Payout: {result['payout_days']} Days\n"
-
-            msg += f"🎁 VIP Rewards:{vip_summary}\n"
-
-            if result["first_deposit"]:
-                msg += "🎉 First Deposit: " + ", ".join(result["first_deposit"]) + "\n"
-            else:
-                msg += "🎉 First Deposit: None\n"
-
-            msg += (
-                f"💳 UPI: {result['upi']} | Bank: {result['bank']}\n"
-                f"━━━━━━━━━━━━━━━━━━━\n"
-                f"▓▓▓▓▓▓▓▓▓▓ 100%"
-            )
-
-            await _update_status_msg(msg)
-
-        elif result["type"] == "failed":
-            failed_list.append(result)
-            reason = result.get("reason", "Failed")
-
-            if result.get("skip") or "SKIP" in reason or "locked" in reason.lower() or "wrong" in reason.lower():
-                skipped_list.append(result)
-                await _update_status_msg(
-                    f"⏭ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
-                    f"🌐 Domain: {get_current_domain()}\n"
-                    f"📱 Phone: {phone}\n"
-                    f"👉 Password: {password}\n"
-                    f"❌ Status: SKIPPED (Wrong Pass / Locked)\n"
-                    f"💬 {reason}"
-                )
-            else:
-                retry_info = " • 🔁 Retried" if is_retry else ""
-                switch_info = " • 🔄 Domain Switched" if switched_in_session else ""
-                await _update_status_msg(
-                    f"❌ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
-                    f"🌐 Domain: {get_current_domain()}{retry_info}{switch_info}\n"
-                    f"📱 Phone: {phone}\n"
-                    f"⚠️ Status: FAILED (Will retry next run)\n"
-                    f"💬 {reason}"
-                )
-
-        if processed_count % 5 == 0 or idx == len(to_process) - 1:
+            status_msg = None
+            current_dom = get_current_domain()
             try:
-                summary_msg = (
-                    "📊 RUNNING SUMMARY\n"
-                    "═══════════════════════\n"
-                    "🌐 Current Domain: " + get_current_domain() + "\n"
-                    "✅ Processed: " + str(processed_count) + "/" + str(process_count) + "\n"
-                    "🎯 Success: " + str(len(success_list)) + "\n"
-                    "❌ Failed (Will retry next run): " + str(len(failed_list)) + "\n"
-                    "⏭️ Skipped (Wrong Pass/Locked): " + str(len(skipped_list)) + "\n"
-                    "🔄 Total Retries: " + str(retry_count) + "\n"
-                    "🌐 Domain Switches: " + str(domain_switches) + "\n"
-                    "═══════════════════════"
+                status_msg = await update.message.reply_text(
+                    f"🔄 [{batch_num}/{process_count}] | Total: [{actual}/{total}]\n"
+                    f"🌐 Domain: {current_dom}\n"
+                    f"📱 Phone: {phone}\n"
+                    f"⏳ [▓▓▓░░░░░░░] 30% • Checking login..."
                 )
-                await update.message.reply_text(summary_msg)
-            except:
+            except Exception:
                 pass
 
-        gc.collect()
+            async def _update_status_msg(text):
+                if status_msg:
+                    try:
+                        await status_msg.edit_text(text)
+                        return
+                    except Exception:
+                        pass
+                try:
+                    await update.message.reply_text(text)
+                except Exception:
+                    pass
+
+            start_time = time.time()
+            attempt = 1
+            max_attempts = 3
+            result = None
+            is_retry = False
+            switched_in_session = False
+            tried_proxies = []
+
+            while attempt <= max_attempts:
+                if STOP_NOW:
+                    break
+
+                result, used_proxy, bot_switched = await _run_bot_attempt(phone, password, tried_proxies)
+                if used_proxy:
+                    tried_proxies.append(used_proxy)
+                if bot_switched:
+                    switched_in_session = True
+                    async with state_lock:
+                        domain_switches += 1
+
+                if result["type"] == "failed":
+                    reason = result.get("reason", "")
+
+                    if "SKIP" in reason or "locked" in reason.lower() or "wrong" in reason.lower() or "disabled" in reason.lower():
+                        result["skip"] = True
+                        break
+
+                    is_net_or_proxy = result.get("is_proxy_error") or (
+                        "Page not loaded" in reason or "Page load" in reason or "timeout" in reason.lower() or
+                        "net::" in reason or "err_" in reason.lower() or "connection" in reason.lower() or
+                        "network" in reason.lower() or "dns" in reason.lower() or "session not created" in reason.lower() or
+                        "proxy" in reason.lower() or "429" in reason or "403" in reason or
+                        "All domains failed" in reason
+                    )
+
+                    if is_net_or_proxy and attempt < max_attempts:
+                        attempt += 1
+                        is_retry = True
+                        async with state_lock:
+                            retry_count += 1
+
+                        if attempt >= max_attempts:
+                            new_domain = switch_domain()
+                            async with state_lock:
+                                domain_switches += 1
+                            switched_in_session = True
+                            switch_note = "🌐 Switched Proxy + Domain: " + new_domain
+                        else:
+                            switch_note = "🛡 Switched to fresh healthy proxy"
+
+                        await _update_status_msg(
+                            f"🔄 [{batch_num}/{process_count}] | Total: [{actual}/{total}]\n"
+                            f"🌐 Domain: {get_current_domain()}\n"
+                            f"📱 Phone: {phone}\n"
+                            f"⏳ [▓▓▓▓▓░░░░░] 55% • Retrying ({attempt}/{max_attempts})\n"
+                            f"⚠️ {reason}\n"
+                            f"{switch_note}"
+                        )
+                        await asyncio.sleep(0.8)
+                        continue
+
+                    break
+                else:
+                    break
+
+            elapsed = time.time() - start_time
+            if not result:
+                return
+
+            async with state_lock:
+                processed_count += 1
+                if result["type"] == "success":
+                    add_success(user_id, result)
+                    success_list.append(result)
+                elif result["type"] == "failed":
+                    failed_list.append(result)
+                    reason = result.get("reason", "Failed")
+                    if result.get("skip") or "SKIP" in reason or "locked" in reason.lower() or "wrong" in reason.lower():
+                        skipped_list.append(result)
+                p_count = processed_count
+
+            if result["type"] == "success":
+                vip_summary = ""
+                if result.get("vip_level_up_rewards"):
+                    for reward in result["vip_level_up_rewards"]:
+                        r_type = reward.get("type", "Level Up")
+                        amt = reward.get("amount", "0")
+                        status = reward.get("status", "Unknown")
+                        if status == "Receive":
+                            vip_summary += "\n   🟢 " + r_type + ": ₹" + amt + " | Receive (GREEN)"
+                        elif status == "Received":
+                            vip_summary += "\n   ⬜ " + r_type + ": ₹" + amt + " | Received (Done)"
+                        else:
+                            vip_summary += "\n   ❓ " + r_type + ": ₹" + amt + " | " + status
+                else:
+                    vip_summary = "\n   ❌ No VIP rewards"
+
+                retry_msg = " • 🔁 Retried" if is_retry else ""
+                switch_msg = " • 🔄 Domain Switched" if switched_in_session else ""
+                dom_used = result.get("domain", get_current_domain())
+
+                msg = (
+                    f"✅ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
+                    f"🌐 Domain: {dom_used}{retry_msg}{switch_msg}\n"
+                    f"📱 Phone: {result['phone']}\n"
+                    f"👉 Password: {result['password']}\n"
+                    f"✅ Login: SUCCESS\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"💰 Balance: {result['balance']}\n"
+                )
+                if result.get("withdrawable") and result["withdrawable"] != "N/A":
+                    msg += f"💵 Withdrawable: {result['withdrawable']}\n"
+                if result.get("safe") and result["safe"] != "N/A":
+                    msg += f"🛡 Safe: {result['safe']}\n"
+                if result.get("arwallet") and result["arwallet"] != "N/A":
+                    msg += f"💳 ARWallet: {result['arwallet']}\n"
+
+                if result.get("vip_status"):
+                    msg += f"👑 VIP: {result['vip_status']}\n"
+                else:
+                    msg += f"👑 VIP: Level {result['vip_level']}"
+                    if result.get("vip_bet_progress"):
+                        msg += f" | Bet: {result['vip_bet_progress']}"
+                    msg += "\n"
+
+                if result.get("total_exp") and result["total_exp"] != "0":
+                    msg += f"📊 Total EXP: {result['total_exp']}\n"
+                if result.get("payout_days") and result["payout_days"] != "0":
+                    msg += f"📅 Payout: {result['payout_days']} Days\n"
+
+                msg += f"🎁 VIP Rewards:{vip_summary}\n"
+
+                if result["first_deposit"]:
+                    msg += "🎉 First Deposit: " + ", ".join(result["first_deposit"]) + "\n"
+                else:
+                    msg += "🎉 First Deposit: None\n"
+
+                msg += (
+                    f"💳 UPI: {result['upi']} | Bank: {result['bank']}\n"
+                    f"━━━━━━━━━━━━━━━━━━━\n"
+                    f"▓▓▓▓▓▓▓▓▓▓ 100%"
+                )
+
+                await _update_status_msg(msg)
+
+            elif result["type"] == "failed":
+                reason = result.get("reason", "Failed")
+                if result.get("skip") or "SKIP" in reason or "locked" in reason.lower() or "wrong" in reason.lower():
+                    await _update_status_msg(
+                        f"⏭ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
+                        f"🌐 Domain: {get_current_domain()}\n"
+                        f"📱 Phone: {phone}\n"
+                        f"👉 Password: {password}\n"
+                        f"❌ Status: SKIPPED (Wrong Pass / Locked)\n"
+                        f"💬 {reason}"
+                    )
+                else:
+                    retry_info = " • 🔁 Retried" if is_retry else ""
+                    switch_info = " • 🔄 Domain Switched" if switched_in_session else ""
+                    await _update_status_msg(
+                        f"❌ [{batch_num}/{process_count}] | Total: [{actual}/{total}] • {round(elapsed, 1)}s\n"
+                        f"🌐 Domain: {get_current_domain()}{retry_info}{switch_info}\n"
+                        f"📱 Phone: {phone}\n"
+                        f"⚠️ Status: FAILED (Will retry next run)\n"
+                        f"💬 {reason}"
+                    )
+
+            if p_count % 5 == 0 or p_count == process_count:
+                try:
+                    summary_msg = (
+                        "📊 RUNNING SUMMARY\n"
+                        "═══════════════════════\n"
+                        "🌐 Current Domain: " + get_current_domain() + "\n"
+                        "👥 Parallel Workers: " + str(MAX_WORKERS) + "\n"
+                        "✅ Processed: " + str(p_count) + "/" + str(process_count) + "\n"
+                        "🎯 Success: " + str(len(success_list)) + "\n"
+                        "❌ Failed (Will retry next run): " + str(len(failed_list)) + "\n"
+                        "⏭️ Skipped (Wrong Pass/Locked): " + str(len(skipped_list)) + "\n"
+                        "🔄 Total Retries: " + str(retry_count) + "\n"
+                        "🌐 Domain Switches: " + str(domain_switches) + "\n"
+                        "═══════════════════════"
+                    )
+                    await update.message.reply_text(summary_msg)
+                except Exception:
+                    pass
+
+    tasks = [asyncio.create_task(process_one(idx, user)) for idx, user in enumerate(to_process)]
+    await asyncio.gather(*tasks)
+    if STOP_NOW:
+        await update.message.reply_text("🛑 STOPPED by user!")
+    gc.collect()
 
     report = (
         "╔═══════════════════════════════════╗\n"
@@ -1492,17 +1499,33 @@ SPEED_PRESETS = {
     "speed_safe":   ("Safe",      3.5, "1 account / 3.5 sec (Extra Safe)"),
 }
 
+WORKER_OPTIONS = [1, 3, 5, 10]
+
 def get_main_keyboard():
     return ReplyKeyboardMarkup(
         [
             ["🚀 Start Login", "🛑 Stop"],
             ["📊 Status", "⚡ Speed"],
-            ["✅ Success", "💰 Balance"],
-            ["👑 VIP", "🧹 Clear All"],
+            ["👥 Workers", "✅ Success"],
+            ["💰 Balance", "👑 VIP"],
+            ["🧹 Clear All"],
         ],
         resize_keyboard=True,
         is_persistent=True,
     )
+
+def get_workers_inline_menu():
+    buttons = [
+        [
+            InlineKeyboardButton(("• " if MAX_WORKERS == 1 else "") + "1 (Serial)", callback_data="workers_1"),
+            InlineKeyboardButton(("• " if MAX_WORKERS == 3 else "") + "3 (Fast)", callback_data="workers_3"),
+        ],
+        [
+            InlineKeyboardButton(("• " if MAX_WORKERS == 5 else "") + "5 (Turbo)", callback_data="workers_5"),
+            InlineKeyboardButton(("• " if MAX_WORKERS == 10 else "") + "10 (MAX)", callback_data="workers_10"),
+        ],
+    ]
+    return InlineKeyboardMarkup(buttons)
 
 def get_speed_inline_menu():
     buttons = [
@@ -1516,14 +1539,40 @@ def get_speed_inline_menu():
 
 async def menu_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"🎮 Menu ready!\n⚡ Current Speed Delay: `{REQUEST_DELAY}s`\nNeeche buttons use karo:",
+        f"🎮 Menu ready!\n⚡ Delay: `{REQUEST_DELAY}s` | 👥 Parallel Workers: `{MAX_WORKERS}`\nNeeche buttons use karo:",
         reply_markup=get_main_keyboard(),
         parse_mode="Markdown",
     )
 
+async def workers_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    await update.message.reply_text(
+        f"👥 **Parallel Workers Select Karo (Max 10)**\n"
+        f"Abhi set hai: `{MAX_WORKERS}` ek saath\n\n"
+        f"Har worker apni alag proxy use karega taaki IP issue na aaye.",
+        reply_markup=get_workers_inline_menu(),
+        parse_mode="Markdown",
+    )
+
+async def workers_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    global MAX_WORKERS
+    query = update.callback_query
+    await query.answer()
+    try:
+        count = int(query.data.split("_", 1)[1])
+    except Exception:
+        return
+    if count in WORKER_OPTIONS:
+        MAX_WORKERS = count
+        await query.edit_message_text(
+            f"✅ **Parallel Workers Updated!**\n\n"
+            f"👥 Ek saath accounts: **{MAX_WORKERS}**\n"
+            f"⚡ Speed Delay: `{REQUEST_DELAY}s`",
+            parse_mode="Markdown",
+        )
+
 async def speed_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text(
-        f"⚡ **Speed Select Karo**\nAbhi set hai: `{REQUEST_DELAY}s` delay",
+        f"⚡ **Speed Select Karo**\nAbhi set hai: `{REQUEST_DELAY}s` delay | 👥 `{MAX_WORKERS}` workers",
         reply_markup=get_speed_inline_menu(),
         parse_mode="Markdown",
     )
@@ -1540,14 +1589,16 @@ async def speed_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
             f"✅ Speed Updated!\n\n"
             f"⚡ Mode: **{label}**\n"
             f"⏱ Delay: `{delay}s`\n"
+            f"👥 Workers: `{MAX_WORKERS}`\n"
             f"ℹ️ {desc}",
             parse_mode="Markdown",
         )
 
 async def clear_all_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    global STOP_NOW, REQUEST_DELAY
+    global STOP_NOW, REQUEST_DELAY, MAX_WORKERS
     STOP_NOW = True
     REQUEST_DELAY = 2.0
+    MAX_WORKERS = 3
     try:
         save_user_data({})
         save_success_history({})
@@ -1559,7 +1610,8 @@ async def clear_all_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         "• Firebase URL reset\n"
         "• Skip count reset\n"
         "• Success history deleted\n"
-        "• Speed reset to Normal (`2.0s`)\n\n"
+        "• Speed reset to Normal (`2.0s`)\n"
+        "• Workers reset to `3`\n\n"
         "Bot ab bilkul fresh hai! Naya URL dalo: `/setfirebase <url>`",
         reply_markup=get_main_keyboard(),
         parse_mode="Markdown",
@@ -1575,6 +1627,8 @@ async def button_text_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
         await status_cmd(update, context)
     elif text == "⚡ Speed":
         await speed_cmd(update, context)
+    elif text == "👥 Workers":
+        await workers_cmd(update, context)
     elif text == "✅ Success":
         await success_cmd(update, context)
     elif text == "💰 Balance":
@@ -1675,6 +1729,7 @@ def main():
     app.add_handler(CommandHandler("clearsuccess", clearsuccess_cmd))
     app.add_handler(CommandHandler("menu", menu_cmd))
     app.add_handler(CommandHandler("speed", speed_cmd))
+    app.add_handler(CommandHandler("workers", workers_cmd))
     app.add_handler(CommandHandler("clearall", clear_all_cmd))
     app.add_handler(CommandHandler("proxies", proxies_cmd))
     app.add_handler(CommandHandler("testproxies", testproxies_cmd))
@@ -1682,6 +1737,7 @@ def main():
     app.add_handler(CommandHandler("removeproxy", removeproxy_cmd))
     app.add_handler(CommandHandler("resetproxies", resetproxies_cmd))
     app.add_handler(CallbackQueryHandler(speed_callback, pattern="^speed_"))
+    app.add_handler(CallbackQueryHandler(workers_callback, pattern="^workers_"))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, button_text_handler))
     app.add_error_handler(error_handler)
 
